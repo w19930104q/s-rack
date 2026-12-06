@@ -668,3 +668,41 @@ impl From<GridSequencerModuleV0> for GridSequencerModule {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth::oscillator::OscillatorModule;
+    use std::sync::{Arc, RwLock};
+
+    /// A clock ticking at 4 Hz must advance the sequencer by the same number
+    /// of steps per second no matter which sample rate the audio device runs
+    /// at.
+    #[test]
+    fn beat_consistent_across_sample_rates() {
+        for sample_rate in [44100_u32, 48000, 96000] {
+            let audio_config = AudioConfig {
+                sample_rate,
+                buffer_size: 512,
+                channels: 2,
+            };
+            let mut osc = OscillatorModule::new(&audio_config);
+            // 440 * 2^val = 4 Hz
+            osc.val = (4.0_f32 / 440.0).log2();
+            let osc: SharedSynthModule = Arc::new(RwLock::new(osc));
+            let mut sequencer = GridSequencerModule::new(&audio_config);
+            // clock the sequencer with the oscillator's square wave
+            sequencer.set_input(0, osc.clone(), 1).unwrap();
+            // run for one second
+            for _ in 0..sample_rate as usize / audio_config.buffer_size {
+                osc.write().unwrap().calc();
+                sequencer.calc();
+            }
+            assert!(
+                (sequencer.current_step as i32 - 4).abs() <= 1,
+                "sample rate {sample_rate}: sequencer advanced to step {}, expected 4",
+                sequencer.current_step
+            );
+        }
+    }
+}

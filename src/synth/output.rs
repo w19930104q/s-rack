@@ -37,10 +37,18 @@ impl SynthModule for OutputModule {
     }
 
     fn set_audio_config(&mut self, audio_config: &AudioConfig) {
-        self.inputs = (0..audio_config.channels).map(|_| None).collect();
-        self.bufs = (0..audio_config.channels)
-            .map(|_| AudioBuffer::new(Some(audio_config.buffer_size)))
-            .collect();
+        if self.bufs.len() == usize::from(audio_config.channels) {
+            // Keep existing connections; only the buffers need to follow the
+            // new configuration.
+            for buf in self.bufs.iter_mut() {
+                buf.resize(audio_config.buffer_size);
+            }
+        } else {
+            self.inputs = (0..audio_config.channels).map(|_| None).collect();
+            self.bufs = (0..audio_config.channels)
+                .map(|_| AudioBuffer::new(Some(audio_config.buffer_size)))
+                .collect();
+        }
     }
 
     fn calc(&mut self) {

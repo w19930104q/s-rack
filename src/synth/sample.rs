@@ -260,3 +260,68 @@ impl SynthModule for SampleModule {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WAVE_SAMPLE_RATE: f32 = 44100.0;
+
+    fn make_playing_module(audio_config: &AudioConfig) -> SampleModule {
+        let mut module = SampleModule::new(audio_config);
+        {
+            let mut wavebox = module.wavebox.lock().unwrap();
+            wavebox.samples = (0..1_000_000).map(|i| i as f32).collect();
+            wavebox.sample_rate = WAVE_SAMPLE_RATE;
+        }
+        module.playing = true;
+        module.pos = 0.0;
+        module
+    }
+
+    /// A loaded sample must play back at the same speed in seconds no matter
+    /// which sample rate the audio device runs at.
+    #[test]
+    fn playback_speed_consistent_across_sample_rates() {
+        for sample_rate in [44100_u32, 48000, 96000] {
+            let audio_config = AudioConfig {
+                sample_rate,
+                buffer_size: 512,
+                channels: 2,
+            };
+            let mut module = make_playing_module(&audio_config);
+            module.calc();
+            let expected = 512.0 * WAVE_SAMPLE_RATE / sample_rate as f32;
+            assert!(
+                (module.pos - expected).abs() < 0.01,
+                "sample rate {sample_rate}: position advanced to {}, expected {expected}",
+                module.pos
+            );
+        }
+    }
+
+    /// Changing the sample rate must update the playback clock so that the
+    /// sample keeps playing at the same speed in seconds.
+    #[test]
+    fn set_audio_config_updates_playback_clock() {
+        let audio_config = AudioConfig {
+            sample_rate: 44100,
+            buffer_size: 512,
+            channels: 2,
+        };
+        let mut module = make_playing_module(&audio_config);
+        module.calc();
+        assert!((module.pos - 512.0).abs() < 0.01);
+        let mut new_config = audio_config.clone();
+        new_config.sample_rate = 96000;
+        module.set_audio_config(&new_config);
+        module.calc();
+        let expected = 512.0 + 512.0 * WAVE_SAMPLE_RATE / 96000.0;
+        assert!(
+            // pos accumulates in f32, so allow for rounding error
+            (module.pos - expected).abs() < 0.05,
+            "position advanced to {}, expected {expected}",
+            module.pos
+        );
+    }
+}

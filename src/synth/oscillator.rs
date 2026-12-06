@@ -14,7 +14,7 @@ pub struct OscillatorModule {
     input: Option<(SharedSynthModule, u8)>,
     #[serde(skip)]
     sync_input: Option<(SharedSynthModule, u8)>,
-    sample_rate: u16,
+    sample_rate: u32,
     sine: AudioBuffer,
     square: AudioBuffer,
     saw: AudioBuffer,
@@ -302,6 +302,101 @@ mod dco_tests {
         let output = module.get_output(0).unwrap();
         let buf = output.get().unwrap();
         assert!((buf[0] - 1.0).abs() < 0.00001); // should continue smoothly into next buffer
+    }
+}
+
+#[cfg(test)]
+mod sample_rate_tests {
+    use super::*;
+
+    fn run_seconds(
+        module: &mut OscillatorModule,
+        audio_config: &AudioConfig,
+        seconds: f32,
+    ) -> Vec<ControlVoltage> {
+        let total = (audio_config.sample_rate as f32 * seconds) as usize;
+        let mut samples = Vec::with_capacity(total);
+        while samples.len() < total {
+            module.calc();
+            module
+                .get_output(0)
+                .unwrap()
+                .with_read(|buf| samples.extend_from_slice(buf.unwrap()));
+        }
+        samples.truncate(total);
+        samples
+    }
+
+    fn count_rising_zero_crossings(samples: &[ControlVoltage]) -> usize {
+        samples
+            .windows(2)
+            .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+            .count()
+    }
+
+    /// Magnitude of the signal at `freq` Hz, computed with the Goertzel
+    /// algorithm.
+    fn spectrum_magnitude(samples: &[ControlVoltage], sample_rate: u32, freq: f64) -> f64 {
+        let omega = 2.0 * PI * freq / f64::from(sample_rate);
+        let coeff = 2.0 * omega.cos();
+        let (mut s0, mut s1, mut s2) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for &sample in samples {
+            s0 = f64::from(sample) + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        (s1 * s1 + s2 * s2 - coeff * s1 * s2).sqrt()
+    }
+
+    /// The default note (440 Hz) must sound for the same amount of time and
+    /// peak at the same spot in the spectrum no matter which sample rate the
+    /// audio device runs at.
+    #[test]
+    fn note_and_spectrum_consistent_across_sample_rates() {
+        for sample_rate in [44100_u32, 48000, 96000] {
+            let audio_config = AudioConfig {
+                sample_rate,
+                buffer_size: 512,
+                channels: 2,
+            };
+            let mut module = OscillatorModule::new(&audio_config);
+            let samples = run_seconds(&mut module, &audio_config, 1.0);
+            let cycles = count_rising_zero_crossings(&samples);
+            assert!(
+                (cycles as i32 - 440).abs() <= 1,
+                "sample rate {sample_rate}: expected 440 cycles in one second, got {cycles}"
+            );
+            let peak = spectrum_magnitude(&samples, sample_rate, 440.0);
+            for other_freq in [220.0, 330.0, 550.0, 660.0, 880.0] {
+                let other = spectrum_magnitude(&samples, sample_rate, other_freq);
+                assert!(
+                    peak > other * 10.0,
+                    "sample rate {sample_rate}: spectrum should peak at 440 Hz \
+                     (magnitude {peak}) but {other_freq} Hz has magnitude {other}"
+                );
+            }
+        }
+    }
+
+    /// Changing the sample rate must update the oscillator's clock so that
+    /// the pitch stays the same.
+    #[test]
+    fn set_audio_config_updates_clock() {
+        let mut audio_config = AudioConfig {
+            sample_rate: 44100,
+            buffer_size: 512,
+            channels: 2,
+        };
+        let mut module = OscillatorModule::new(&audio_config);
+        run_seconds(&mut module, &audio_config, 0.5);
+        audio_config.sample_rate = 96000;
+        module.set_audio_config(&audio_config);
+        let samples = run_seconds(&mut module, &audio_config, 0.5);
+        let cycles = count_rising_zero_crossings(&samples);
+        assert!(
+            (cycles as i32 - 220).abs() <= 1,
+            "expected 220 cycles in half a second after sample rate change, got {cycles}"
+        );
     }
 }
 

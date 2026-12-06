@@ -2,6 +2,8 @@
 
 ## Upcoming release
 
+* Allow switching the audio device sample rate at runtime; note timing,
+  envelope times, sample playback and filter cutoff stay consistent
 * Add freeverb
 * Show black keys on sequencer
 * Add noise module

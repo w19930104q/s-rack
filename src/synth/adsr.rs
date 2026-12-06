@@ -67,6 +67,7 @@ impl SynthModule for ADSRModule {
     }
 
     fn set_audio_config(&mut self, audio_config: &AudioConfig) {
+        self.sample_rate = audio_config.sample_rate as f32;
         self.output_buffer.resize(audio_config.buffer_size);
     }
 
@@ -272,5 +273,140 @@ impl SynthModule for ADSRModule {
 
     fn ui_dirty(&self) -> bool {
         self.ui_dirty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth::test_utils::ConstantModule;
+    use std::sync::{Arc, RwLock};
+
+    const A_SEC: f32 = 0.1;
+    const D_SEC: f32 = 0.2;
+    const S_VAL: f32 = 0.5;
+    const R_SEC: f32 = 0.3;
+
+    fn make_adsr(audio_config: &AudioConfig) -> (ADSRModule, SharedSynthModule, SharedSynthModule) {
+        let mut adsr = ADSRModule::new(audio_config);
+        adsr.a_sec = A_SEC;
+        adsr.d_sec = D_SEC;
+        adsr.s_val = S_VAL;
+        adsr.r_sec = R_SEC;
+        let gate_on: SharedSynthModule =
+            Arc::new(RwLock::new(ConstantModule::new(audio_config, 1.0)));
+        let gate_off: SharedSynthModule =
+            Arc::new(RwLock::new(ConstantModule::new(audio_config, 0.0)));
+        adsr.set_input(0, gate_on.clone(), 0).unwrap();
+        (adsr, gate_on, gate_off)
+    }
+
+    fn output(adsr: &ADSRModule) -> Vec<ControlVoltage> {
+        let mut samples = Vec::new();
+        adsr.get_output(0)
+            .unwrap()
+            .with_read(|buf| samples.extend_from_slice(buf.unwrap()));
+        samples
+    }
+
+    /// The envelope phase accumulates in f32, so allow a small relative
+    /// error in addition to a few samples of absolute error.
+    fn assert_timing(actual: usize, expected: f32, what: &str, sample_rate: u32) {
+        assert!(
+            (actual as f32 - expected).abs() <= 4.0 + 0.005 * expected,
+            "sample rate {sample_rate}: {what} took {actual} samples, expected {expected}"
+        );
+    }
+
+    /// Attack, decay and release times are given in seconds and must take the
+    /// same number of seconds no matter which sample rate the audio device
+    /// runs at.
+    #[test]
+    fn delay_times_consistent_across_sample_rates() {
+        for sample_rate in [44100_u32, 48000, 96000] {
+            let audio_config = AudioConfig {
+                sample_rate,
+                buffer_size: 512,
+                channels: 2,
+            };
+            let (mut adsr, gate_on, gate_off) = make_adsr(&audio_config);
+            let buffers_per_second = sample_rate as usize / audio_config.buffer_size + 1;
+            let mut samples = Vec::new();
+            // one second with the gate open
+            for _ in 0..buffers_per_second {
+                gate_on.write().unwrap().calc();
+                adsr.calc();
+                samples.extend(output(&adsr));
+            }
+            let gate_off_idx = samples.len();
+            // half a second with the gate closed
+            adsr.set_input(0, gate_off.clone(), 0).unwrap();
+            for _ in 0..buffers_per_second / 2 {
+                gate_off.write().unwrap().calc();
+                adsr.calc();
+                samples.extend(output(&adsr));
+            }
+            let sr = sample_rate as f32;
+            let attack_end = samples
+                .iter()
+                .position(|&s| s >= 0.999)
+                .expect("envelope never reached its peak");
+            assert_timing(attack_end, A_SEC * sr, "attack", sample_rate);
+            let decay_end = attack_end
+                + samples[attack_end..]
+                    .iter()
+                    .position(|&s| s <= S_VAL + 0.0001)
+                    .expect("envelope never reached sustain level");
+            assert_timing(decay_end, (A_SEC + D_SEC) * sr, "decay", sample_rate);
+            let release_end = gate_off_idx
+                + samples[gate_off_idx..]
+                    .iter()
+                    .position(|&s| s <= 0.0001)
+                    .expect("envelope never released");
+            assert_timing(
+                release_end - gate_off_idx,
+                R_SEC * sr,
+                "release",
+                sample_rate,
+            );
+        }
+    }
+
+    /// Changing the sample rate while a note is playing must update the
+    /// envelope's clock so that the remaining stages still take the same
+    /// number of seconds.
+    #[test]
+    fn sample_rate_change_updates_clock() {
+        let audio_config = AudioConfig {
+            sample_rate: 48000,
+            buffer_size: 512,
+            channels: 2,
+        };
+        let (mut adsr, gate_on, _gate_off) = make_adsr(&audio_config);
+        // run five buffers (2560 samples) at 48000 Hz
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            gate_on.write().unwrap().calc();
+            adsr.calc();
+            samples.extend(output(&adsr));
+        }
+        let samples_before_switch = samples.len();
+        // switch to 96000 Hz; the remaining attack must still take the
+        // remaining fraction of A_SEC seconds
+        let mut new_config = audio_config.clone();
+        new_config.sample_rate = 96000;
+        adsr.set_audio_config(&new_config);
+        for _ in 0..20 {
+            gate_on.write().unwrap().calc();
+            adsr.calc();
+            samples.extend(output(&adsr));
+        }
+        let attack_end = samples
+            .iter()
+            .position(|&s| s >= 0.999)
+            .expect("envelope never reached its peak");
+        let elapsed_before = samples_before_switch as f64 / 48000.0;
+        let expected = samples_before_switch as f64 + (f64::from(A_SEC) - elapsed_before) * 96000.0;
+        assert_timing(attack_end, expected as f32, "attack", 96000);
     }
 }

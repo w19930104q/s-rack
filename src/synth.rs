@@ -19,7 +19,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Clone)]
 pub struct AudioConfig {
-    pub sample_rate: u16,
+    pub sample_rate: u32,
     pub buffer_size: usize,
     pub channels: u8,
 }
@@ -195,7 +195,9 @@ pub fn plan_execution(
     // find leaves first, then search for nodes for which children have already been visited
     // find next node with no dependencies that haven't been visited
     while let Some(node) = to_search
-        .iter().filter(|&m| !visited.contains(&ByAddress(m.clone()))).cloned()
+        .iter()
+        .filter(|&m| !visited.contains(&ByAddress(m.clone())))
+        .cloned()
         .filter(|m| {
             !edges
                 .get(&ByAddress(m.clone()))
@@ -381,9 +383,7 @@ pub fn any_module_to_enum(module: Box<&dyn SynthModule>) -> Result<SynthModuleTy
         )));
     }
     if let Some(module) = module.downcast_ref::<vca::VCAModule>() {
-        return Ok(SynthModuleType::VCAModuleV0(prep_for_serialization(
-            module,
-        )));
+        return Ok(SynthModuleType::VCAModuleV0(prep_for_serialization(module)));
     }
     if let Some(module) = module.downcast_ref::<filter::MoogFilterModule>() {
         return Ok(SynthModuleType::MoogFilterModuleV1(prep_for_serialization(
@@ -512,6 +512,91 @@ pub fn get_catalog() -> Vec<(String, Box<dyn Fn(&AudioConfig) -> SharedSynthModu
             }),
         ),
     ]
+}
+
+#[cfg(test)]
+pub(crate) mod test_utils {
+    use super::*;
+
+    /// A module which outputs a constant control voltage. Useful for
+    /// providing gates and clocks to modules under test.
+    pub(crate) struct ConstantModule {
+        id: String,
+        val: ControlVoltage,
+        out: AudioBuffer,
+    }
+
+    impl ConstantModule {
+        pub(crate) fn new(audio_config: &AudioConfig, val: ControlVoltage) -> Self {
+            Self {
+                id: uuid::Uuid::new_v4().into(),
+                val,
+                out: AudioBuffer::new(Some(audio_config.buffer_size)),
+            }
+        }
+    }
+
+    impl SynthModule for ConstantModule {
+        fn get_id(&self) -> String {
+            self.id.clone()
+        }
+
+        fn get_name(&self) -> String {
+            "Constant".to_string()
+        }
+
+        fn calc(&mut self) {
+            self.out.with_write(|out| out.unwrap().fill(self.val));
+        }
+
+        fn get_num_inputs(&self) -> u8 {
+            0
+        }
+
+        fn get_num_outputs(&self) -> u8 {
+            1
+        }
+
+        fn get_input(&self, _input_idx: u8) -> Result<Option<(SharedSynthModule, u8)>, ()> {
+            Err(())
+        }
+
+        fn get_input_label(&self, _input_idx: u8) -> Result<Option<String>, ()> {
+            Err(())
+        }
+
+        fn get_output_label(&self, _output_idx: u8) -> Result<Option<String>, ()> {
+            Ok(None)
+        }
+
+        fn get_output(&self, output_idx: u8) -> Result<AudioBuffer, ()> {
+            match output_idx {
+                0 => Ok(self.out.clone()),
+                _ => Err(()),
+            }
+        }
+
+        fn set_input(
+            &mut self,
+            _input_idx: u8,
+            _src_module: SharedSynthModule,
+            _src_port: u8,
+        ) -> Result<(), ()> {
+            Err(())
+        }
+
+        fn disconnect_input(&mut self, _input_idx: u8) -> Result<(), ()> {
+            Err(())
+        }
+
+        fn set_audio_config(&mut self, audio_config: &AudioConfig) {
+            self.out.resize(audio_config.buffer_size);
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
 }
 
 #[cfg(test)]

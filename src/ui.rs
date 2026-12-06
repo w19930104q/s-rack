@@ -158,10 +158,13 @@ impl SynthModuleWorkspace {
     }
 
     pub fn set_audio_config(&self, audio_config: synth::AudioConfig) {
-        {
-            let mut workspace = self.0.write().unwrap();
-            workspace.audio_config = Some(audio_config)
+        let mut workspace = self.0.write().unwrap();
+        // Update every module's clock at once so that all time-related
+        // modules follow the new sample rate together.
+        for module in workspace.modules.iter() {
+            module.write().unwrap().set_audio_config(&audio_config);
         }
+        workspace.audio_config = Some(audio_config);
     }
 
     pub fn add_module(&self, module: synth::SharedSynthModule) {
@@ -689,4 +692,50 @@ pub fn run_async<F: Future<Output = ()> + Send + 'static>(f: F) {
 #[cfg(target_arch = "wasm32")]
 pub fn run_async<F: Future<Output = ()> + 'static>(f: F) {
     wasm_bindgen_futures::spawn_local(f);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth::AudioConfig;
+
+    /// Switching the sample rate must reach every module in the workspace at
+    /// once.
+    #[test]
+    fn set_audio_config_updates_all_modules() {
+        let audio_config = AudioConfig {
+            sample_rate: 48000,
+            buffer_size: 512,
+            channels: 2,
+        };
+        let workspace = SynthModuleWorkspace::new();
+        workspace.set_audio_config(audio_config.clone());
+        workspace.add_module(Arc::new(RwLock::new(synth::output::OutputModule::new(
+            &audio_config,
+        ))));
+        for (_, construct) in synth::get_catalog() {
+            workspace.add_module(construct(&audio_config));
+        }
+        let mut new_config = audio_config.clone();
+        new_config.sample_rate = 96000;
+        new_config.buffer_size = 256;
+        workspace.set_audio_config(new_config);
+        let inner = workspace.0.read().unwrap();
+        assert_eq!(inner.audio_config.as_ref().unwrap().sample_rate, 96000);
+        for module in inner.modules.iter() {
+            let module = module.read().unwrap();
+            for output_idx in 0..module.get_num_outputs() {
+                module
+                    .get_output(output_idx)
+                    .unwrap()
+                    .with_read(|buf| assert_eq!(buf.unwrap().len(), 256));
+            }
+            if let Some(output_module) = module
+                .as_any()
+                .downcast_ref::<synth::output::OutputModule>()
+            {
+                output_module.bufs[0].with_read(|buf| assert_eq!(buf.unwrap().len(), 256));
+            }
+        }
+    }
 }

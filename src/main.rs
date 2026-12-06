@@ -51,7 +51,7 @@ impl AudioEngine {
             .build_output_stream(
                 &cpal::StreamConfig {
                     channels: audio_config.channels as u16,
-                    sample_rate: cpal::SampleRate(audio_config.sample_rate as u32),
+                    sample_rate: cpal::SampleRate(audio_config.sample_rate),
                     buffer_size: cpal::BufferSize::Fixed(
                         audio_config.buffer_size.try_into().unwrap(),
                     ),
@@ -104,6 +104,7 @@ struct SRackApp {
     workspace: ui::SynthModuleWorkspace,
     audio_config: synth::AudioConfig,
     audio_engine: Option<AudioEngine>,
+    modules_initialized: bool,
     web: bool,
 }
 
@@ -117,6 +118,7 @@ impl SRackApp {
                 channels: 2,
             },
             audio_engine: None,
+            modules_initialized: false,
             web,
         }
     }
@@ -126,10 +128,13 @@ impl eframe::App for SRackApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.audio_engine.is_none() && (!self.web || ctx.is_using_pointer()) {
             self.workspace.set_audio_config(self.audio_config.clone());
-            self.workspace
-                .add_module(Arc::new(RwLock::new(synth::output::OutputModule::new(
-                    &self.audio_config,
-                ))));
+            if !self.modules_initialized {
+                self.workspace
+                    .add_module(Arc::new(RwLock::new(synth::output::OutputModule::new(
+                        &self.audio_config,
+                    ))));
+                self.modules_initialized = true;
+            }
             self.audio_engine = Some(AudioEngine::new(
                 &self.audio_config,
                 self.workspace.get_plan(),
@@ -161,6 +166,35 @@ impl eframe::App for SRackApp {
                         }
                     }
                 });
+                let mut new_sample_rate = None;
+                ui.menu_button("Audio", |ui| {
+                    for sample_rate in [44_100_u32, 48_000, 88_200, 96_000] {
+                        if ui
+                            .selectable_label(
+                                self.audio_config.sample_rate == sample_rate,
+                                format!("{sample_rate} Hz"),
+                            )
+                            .clicked()
+                        {
+                            new_sample_rate = Some(sample_rate);
+                        }
+                    }
+                });
+                if let Some(sample_rate) =
+                    new_sample_rate.filter(|sr| *sr != self.audio_config.sample_rate)
+                {
+                    self.audio_config.sample_rate = sample_rate;
+                    // stop the old stream, update every module's clock, then
+                    // restart the stream at the new sample rate
+                    drop(self.audio_engine.take());
+                    self.workspace.set_audio_config(self.audio_config.clone());
+                    self.audio_engine = Some(AudioEngine::new(
+                        &self.audio_config,
+                        self.workspace.get_plan(),
+                        self.workspace.get_output(),
+                        Some(ctx.clone()),
+                    ));
+                }
             });
         });
         egui::CentralPanel::default().show(ctx, |ui| {

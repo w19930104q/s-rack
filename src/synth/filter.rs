@@ -8,6 +8,12 @@ use std::any::Any;
 /// and the implementation at
 /// https://www.musicdsp.org/en/latest/Filters/25-moog-vcf-variation-1.html
 
+/// Sample rate assumed by patches saved before the filter became
+/// sample-rate aware.
+fn default_sample_rate() -> u32 {
+    48000
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct MoogFilterModule {
     id: String,
@@ -21,6 +27,8 @@ pub struct MoogFilterModule {
     freq: f32,
     res: f32,
     exp_amt: f32,
+    #[serde(default = "default_sample_rate")]
+    sample_rate: u32,
     state: InternalMoogFilterState,
 }
 
@@ -36,6 +44,7 @@ impl MoogFilterModule {
             freq: 0.2,
             res: 0.5,
             exp_amt: 0.5,
+            sample_rate: audio_config.sample_rate,
             state: InternalMoogFilterState::default(),
         }
     }
@@ -68,7 +77,7 @@ impl InternalMoogFilterState {
         }
         let input = input - (self.q * self.b[4]);
         let mut t1;
-        
+
         t1 = self.b[1];
         self.b[1] = (input + self.b[0]) * self.p - self.b[1] * self.f;
         let t2 = self.b[2];
@@ -101,6 +110,14 @@ impl SynthModule for MoogFilterModule {
     }
 
     fn set_audio_config(&mut self, audio_config: &AudioConfig) {
+        if self.sample_rate != audio_config.sample_rate {
+            // The cutoff parameter is normalized to the sample rate; rescale
+            // it so that the cutoff frequency in Hz (and therefore the
+            // spectrum) stays the same across sample rates.
+            let ratio = self.sample_rate as f32 / audio_config.sample_rate as f32;
+            self.freq = (self.freq * ratio).clamp(0.0, 1.0);
+            self.sample_rate = audio_config.sample_rate;
+        }
         self.lowpass.resize(audio_config.buffer_size);
         self.bandpass.resize(audio_config.buffer_size);
         self.highpass.resize(audio_config.buffer_size);
@@ -275,7 +292,40 @@ impl From<MoogFilterModuleV0> for MoogFilterModule {
             freq: other.freq,
             res: other.res,
             exp_amt: other.exp_amt,
+            sample_rate: default_sample_rate(),
             state: other.state,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The filter's cutoff parameter is normalized to the sample rate, so
+    /// changing the sample rate must rescale it to keep the cutoff frequency
+    /// in Hz (and the resulting spectrum) constant.
+    #[test]
+    fn cutoff_frequency_consistent_across_sample_rates() {
+        let audio_config = AudioConfig {
+            sample_rate: 48000,
+            buffer_size: 512,
+            channels: 2,
+        };
+        let mut module = MoogFilterModule::new(&audio_config);
+        module.freq = 0.4;
+        let cutoff_hz = module.freq * 48000.0;
+        for sample_rate in [44100_u32, 96000] {
+            let mut new_config = audio_config.clone();
+            new_config.sample_rate = sample_rate;
+            module.set_audio_config(&new_config);
+            assert!(
+                (module.freq * sample_rate as f32 - cutoff_hz).abs() < 1.0,
+                "sample rate {sample_rate}: cutoff moved from {cutoff_hz} Hz to {} Hz",
+                module.freq * sample_rate as f32
+            );
+            module.set_audio_config(&audio_config);
+            assert!((module.freq * 48000.0 - cutoff_hz).abs() < 1.0);
         }
     }
 }
